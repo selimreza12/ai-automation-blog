@@ -11,200 +11,208 @@ featured: false
 
 ## Architecture Overview
 
-Manual client onboarding is prone to human error, slow response times, and inconsistent client experiences. By pairing **Make.com** as our orchestration engine, **OpenAI (GPT-4o)** as our intelligent data processor, and **Notion** as our central CRM, we can build an end-to-end automated onboarding pipeline.
+Manual client onboarding creates operational bottlenecks, delays project kickoff times, and introduces human error during data entry. This architecture establishes an automated pipeline that receives raw client intake data, enriches and structures it using AI, creates populated records inside Notion, and dispatches multi-channel notifications.
 
-Here is the high-level system architecture for this workflow:
-
-```text
-  [ Form Submission / Intake ]
-               │
-               ▼
-   ┌──────────────────────┐
-   │  1. Custom Webhook   │ (Make.com Trigger)
-   └──────────┬───────────┘
-              │
-              ▼
-   ┌──────────────────────┐
-   │ 2. Data Validation   │ (Schema Checking & Data Cleaning)
-   └──────────┬───────────┘
-              │
-              ▼
-   ┌──────────────────────┐
-   │ 3. AI Enrichment     │ (OpenAI GPT-4o JSON Response)
-   └──────────┬───────────┘
-              │
-              ▼
-   ┌──────────────────────┐
-   │  4. Notion Sync      │ (Create Client Record & Task Cards)
-   └──────────┬───────────┘
-              │
-              ▼
-   ┌──────────────────────┐
-   │ 5. Notifications     │ (Slack Team Alerts & Email Dispatch)
-   └──────────────────────┘
+```
+┌─────────────────┐      ┌─────────────────┐      ┌─────────────────┐
+│ Client Intake   │─────>│ Make.com        │─────>│ OpenAI GPT-4o   │
+│ (Typeform/Form) │      │ Webhook Listener│      │ Data Parsing    │
+└─────────────────┘      └─────────────────┘      └─────────────────┘
+                                                           │
+                                                           ▼
+┌─────────────────┐      ┌─────────────────┐      ┌─────────────────┐
+│ Slack Alert &   │<─────│ Notion Database │<─────│ Router &        │
+│ Client Email    │      │ & Task Sync     │      │ Data Validation │
+└─────────────────┘      └─────────────────┘      └─────────────────┘
 ```
 
-### Flow Component Breakdown
-1. **Input Trigger**: A custom webhook receiving incoming client intake payload (from Tally, Typeform, or a custom frontend app).
-2. **Validation Steps**: A Make.com basic module filter verifying payload integrity, valid email formats, and required business inputs.
-3. **Data Storage & Processing**: OpenAI processes raw intake responses into structured action items, risk scores, and tailored onboarding checklists. Notion stores client metadata, records, and AI-generated dynamic tasks.
-4. **Automated Notifications**: Internal Slack alerts via Block Kit for project managers and personalized email confirmation dispatched to the client.
+### Component Breakdown
+
+1. **Input Trigger**: A custom webhook endpoint in Make.com receiving raw JSON payloads from an intake form (e.g., Typeform, Tally, or a custom Web Application).
+2. **Validation & Normalization**: Data filtering and conditional routes to validate email syntax, confirm required project parameters, and handle missing attributes.
+3. **AI Enrichment**: OpenAI GPT-4o integration utilizing structured output (`json_object`) to summarize project scope, extract deliverables, assess project risk, and generate an actionable onboarding task list.
+4. **Data Storage & Sync**: Native Notion API integration to create a Client record, generate a dynamic Project Workspace, and insert auto-generated onboarding tasks.
+5. **Automated Notifications**: Slack API for real-time team notifications and an SMTP/Postmark dispatch for sending personalized welcome onboarding links to the client.
 
 ---
 
 ## Step 1: Setting Up the Trigger & Payload
 
-To capture client intake data securely, set up a **Custom Webhook** module in Make.com.
+To start the pipeline, create a **Custom Webhook** module in Make.com. This acts as an HTTP listener waiting for `POST` requests.
 
 ### 1. Webhook Setup
-1. In your Make scenario, add the **Webhooks** app and select **Custom Webhook**.
-2. Click **Add**, name your webhook `Client Intake Webhook - Production`, and copy the generated URL.
-3. Configure your frontend intake form (e.g., Tally or Typeform) to send a `POST` JSON request to this endpoint upon submission.
+* In Make.com, add the **Webhooks > Custom Webhook** module.
+* Click **Add**, name your webhook `Client-Onboarding-Trigger`, and copy the generated URL.
+* Send a test payload from Postman or your form software to establish the data structure.
 
-### 2. Payload Schema Design
-Ensure your intake form sends clean JSON formatted matching the target structure:
+### 2. Standardized JSON Payload Structure
+
+Ensure your form or client intake endpoint posts data matching the following structured format:
 
 ```json
 {
-  "client_name": "Sarah Connor",
-  "company_name": "Cyberdyne Systems",
-  "client_email": "sarah@cyberdyne.io",
-  "tier": "Enterprise",
-  "budget": 25000,
-  "project_goals": "Automate internal HR workflows and sync legacy CRM with modern database infrastructure.",
-  "tech_stack": ["HubSpot", "PostgreSQL", "Slack"],
-  "target_kickoff_date": "2026-01-15"
+  "client": {
+    "fullName": "Jane Doe",
+    "email": "jane@acme-corp.com",
+    "companyName": "Acme Corp",
+    "website": "https://acme-corp.com"
+  },
+  "project": {
+    "serviceTier": "Enterprise AI Architecture",
+    "budget": 25000,
+    "targetLaunchDate": "2027-02-15",
+    "rawScopeDescription": "We need an internal RAG system integrated with our existing Knowledge Base in Notion and customer service channels. We expect high security and multi-tenant capabilities."
+  }
 }
 ```
 
-### 3. Data Validation & Pre-processing
-Right after the Webhook module, add a **Filter** route to guarantee data sanity before consuming downstream API credits.
+### 3. Validation Logic (Make.com Filters)
 
-- **Filter Condition 1**: `client_email` **Contains** `@`
-- **Filter Condition 2**: `company_name` **Exists**
-- **Filter Condition 3**: `budget` **Is greater than or equal to** `1000`
+Immediately after the Webhook module, place a **Router**. Set filter rules to validate incoming data before invoking upstream downstream paid APIs:
 
-If the payload fails validation, Make halts execution or routes to an error logging pipeline without calling the AI module.
+```text
+Condition 1: client.email  [Contains]  @
+Condition 2: project.budget [Greater than or equal to] 5000
+Condition 3: client.companyName [Exists]
+```
+
+If validation fails, route the bundle to a fallback module (e.g., logging to a dead-letter sheet or firing a Slack warning).
 
 ---
 
 ## Step 2: Processing Data with AI
 
-Once payload validity is confirmed, pass the intake parameters to **OpenAI (GPT-4o)** to generate contextual project insights, evaluate potential project risks, and tailor an onboarding task list.
+Raw onboarding responses are often unstructured. We route the validated bundle into an **OpenAI (Create a Completion)** module to transform free-text requirements into structured execution plans.
 
-### 1. Configure the OpenAI Module
-Add the **OpenAI (ChatGPT)** module with the action **Create a Completion (Prompt / Chat)**. Select model `gpt-4o`.
+### 1. Configuration
+* **Model**: `gpt-4o`
+* **Response Format**: `{ "type": "json_object" }`
+* **Temperature**: `0.2` (low variance for reliable JSON structural adherence)
 
-Set **Response Format** to `json_object` to enforce strict schema adherence.
+### 2. System and User Prompt Design
 
-### 2. Prompt Engineering Strategy
-
-#### **System Prompt**
+**System Prompt:**
 ```text
-You are an executive Operations AI Architect for a modern agency. 
-Your task is to analyze client intake payloads and output a structured JSON object containing:
-1. An executive summary of the project.
-2. A technical complexity assessment score (1-10).
-3. A list of 3-5 specific initial onboarding tasks formatted as JSON strings.
-4. Identified risk factors based on tech stack or project goals.
+You are an executive project management AI for an elite technical agency.
+Analyze incoming client submission payloads and produce a JSON response adhering strictly to the schema provided.
+Do not include markdown syntax formatting or commentary outside the JSON object.
+```
 
-Return ONLY a valid JSON object matching this schema:
+**User Prompt Payload:**
+```text
+Analyze the following client intake context:
+Company: {{1.client.companyName}}
+Service Tier: {{1.project.serviceTier}}
+Raw Description: {{1.project.rawScopeDescription}}
+
+Output JSON adhering to this exact schema:
 {
-  "executive_summary": "string",
-  "complexity_score": number,
-  "risk_factors": ["string"],
-  "tasks": [
+  "executiveSummary": "string",
+  "technicalComplexity": "Low" | "Medium" | "High",
+  "riskAssessment": "string",
+  "recommendedTasks": [
     {
-      "task_name": "string",
+      "title": "string",
       "priority": "High" | "Medium" | "Low",
-      "department": "Engineering" | "Operations" | "Design"
+      "category": "Setup" | "Architecture" | "Security" | "Review"
     }
   ]
 }
 ```
 
-#### **User Prompt**
-```text
-Analyze the following client intake submission:
+### 3. Parsing the AI Output
 
-Client: {{1.client_name}}
-Company: {{1.company_name}}
-Tier: {{1.tier}}
-Budget: ${{1.budget}}
-Project Goals: {{1.project_goals}}
-Current Tech Stack: {{1.tech_stack}}
-Target Kickoff: {{1.target_kickoff_date}}
-```
-
-### 3. Parsing the Structured Output
-Place a **Parse JSON** module directly after the OpenAI module, targeting `1.choices[].message.content`. This unlocks variables such as `tasks[]`, `executive_summary`, and `complexity_score` for seamless mapping into Notion.
+Place a **JSON > Parse JSON** module directly after the OpenAI module. Pass `{{2.choices[].message.content}}` into the Data Structure field to map dynamic attributes downstream.
 
 ---
 
 ## Step 3: Dispatch & CRM Sync
 
-Now we synchronize our structured data into **Notion** and notify the operations team.
+Once structured data is available, populate your CRM environment (Notion) and issue immediate team and client alerts.
 
-### 1. Notion CRM Database Setup
-Ensure your Notion workspace contains a **Clients** database with the following property configurations:
-
-| Property Name | Property Type | Value Source |
-| :--- | :--- | :--- |
-| **Company Name** | Title | `{{1.company_name}}` |
-| **Primary Contact** | Text | `{{1.client_name}}` |
-| **Email** | Email | `{{1.client_email}}` |
-| **Status** | Status | `Onboarding` |
-| **Contract Value** | Number | `{{1.budget}}` |
-| **AI Summary** | Text | `{{3.executive_summary}}` |
-| **Complexity Score** | Number | `{{3.complexity_score}}` |
-
-### 2. Syncing Client Entry & Auto-creating Tasks
-1. Add a **Notion -> Create a Database Item** module mapping your verified Webhook and OpenAI variables to the table properties shown above.
-2. Store the returned **Notion Page ID**.
-3. Add a **Make Iterator** module to loop over the array `3.tasks[]` returned by the AI module.
-4. Connect another **Notion -> Create a Database Item** module (targeting an inline *Onboarding Tasks* database), linking each new task back to the Parent Client Page via a **Relation** field using the Notion Page ID.
-
-```text
-[Parse JSON] ──► [Create Client in Notion] ──► [Iterator (tasks[])] ──► [Create Notion Task]
+```
+       ┌──────────────────────────────┐
+       │ Notion: Create Client Page   │
+       └──────────────┬───────────────┘
+                      │ (Passes Page ID)
+                      ▼
+       ┌──────────────────────────────┐
+       │ Make.com Iterator            │
+       │ (Loops recommendedTasks)     │
+       └──────────────┬───────────────┘
+                      │
+                      ▼
+       ┌──────────────────────────────┐
+       │ Notion: Create Task Items    │
+       └──────────────┬───────────────┘
+                      │
+                      ▼
+       ┌──────────────────────────────┐
+       │ Slack & Email Notifications  │
+       └──────────────────────────────┘
 ```
 
-### 3. Dispatching Notifications
+### 1. Create Main Client Hub in Notion
 
-#### **A. Internal Notification (Slack)**
-Add a **Slack -> Create a Message** module targeting your internal `#client-onboarding` channel using standard Block Kit markdown:
+Add the **Notion > Create a Database Item** module configured to your **Clients Database**:
+
+* **Database ID**: Select your `Clients` database.
+* **Properties Mapping**:
+  * `Client Name` (Title) ➔ `{{1.client.companyName}}`
+  * `Contact Person` (Text) ➔ `{{1.client.fullName}}`
+  * `Email` (Email) ➔ `{{1.client.email}}`
+  * `Status` (Select) ➔ `Onboarding`
+  * `Complexity` (Select) ➔ `{{3.technicalComplexity}}`
+  * `Executive Summary` (Text) ➔ `{{3.executiveSummary}}`
+
+### 2. Dynamic Task Creation via Iterators
+
+To add generated action items to Notion dynamically:
+
+1. Connect a **Flow Control > Iterator** module.
+2. Set the Array parameter to `{{3.recommendedTasks}}`.
+3. Follow the Iterator with a **Notion > Create a Database Item** module targeting your **Tasks Database**.
+4. Map properties inside the loop:
+   * `Task Title` ➔ `{{4.value.title}}`
+   * `Priority` ➔ `{{4.value.priority}}`
+   * `Category` ➔ `{{4.value.category}}`
+   * `Parent Client` (Relation) ➔ `[{{5.id}}]` *(ID of the newly created Client page)*
+
+### 3. Team Notification (Slack)
+
+Add a **Slack > Create a Message** module targeting your `#client-onboarding` channel:
 
 ```text
-🚨 *New Client Onboarded!*
-• *Company:* {{1.company_name}} ({{1.tier}} Tier)
-• *Contact:* {{1.client_name}} <mailto:{{1.client_email}}|Email>
-• *Complexity Score:* {{3.complexity_score}}/10
-• *Executive Summary:* {{3.executive_summary}}
+🚨 *New Client Onboarded: {{1.client.companyName}}*
+• *Contact:* {{1.client.fullName}} ({{1.client.email}})
+• *Service:* {{1.project.serviceTier}}
+• *Complexity:* {{3.technicalComplexity}}
+• *Notion Page:* {{5.url}}
 
-🔗 <https://notion.so/{{2.page_id}}|View Client Record in Notion>
+*Executive Summary:*
+>{{3.executiveSummary}}
 ```
-
-#### **B. Client Email Dispatch (Gmail / Resend)**
-Send an automated notification to `{{1.client_email}}`:
-
-- **Subject**: Welcome to the Agency, {{1.client_name}}! Next Steps for {{1.company_name}}
-- **Body**: Include kickoff meeting links (e.g., Calendly), a list of preliminary requirements, and confirmation of target date `{{1.target_kickoff_date}}`.
 
 ---
 
 ## JSON Blueprint Configuration
 
-Below is a lightweight representation of the scenario blueprint. You can adapt this structural setup directly within Make.com or import your scenario structure via JSON.
+Below is a functional Make.com scenario blueprint layout. You can import this structure directly into your Make workflow builder via the **Import Blueprint** options panel.
 
 ```json
 {
-  "name": "Production Client Onboarding Workflow",
+  "name": "Automated Client Onboarding Pipeline",
   "modules": [
     {
       "id": 1,
       "module": "gateway:CustomWebhook",
       "version": 1,
       "parameters": {
-        "hook": "client_intake_prod"
+        "hook": 123456,
+        "maxResults": 1
+      },
+      "metadata": {
+        "designer": { "x": 100, "y": 200 }
       }
     },
     {
@@ -213,7 +221,11 @@ Below is a lightweight representation of the scenario blueprint. You can adapt t
       "version": 1,
       "parameters": {
         "model": "gpt-4o",
+        "temperature": 0.2,
         "response_format": { "type": "json_object" }
+      },
+      "metadata": {
+        "designer": { "x": 350, "y": 200 }
       }
     },
     {
@@ -221,27 +233,66 @@ Below is a lightweight representation of the scenario blueprint. You can adapt t
       "module": "json:ParseJSON",
       "version": 1,
       "parameters": {
-        "json": "{{2.choices[0].message.content}}"
+        "json": "{{2.choices[1].message.content}}"
+      },
+      "metadata": {
+        "designer": { "x": 600, "y": 200 }
       }
     },
     {
       "id": 4,
-      "module": "notion:createDatabaseItem",
-      "version": 1,
+      "module": "notion:createADatabaseItem",
+      "version": 2,
       "parameters": {
-        "database_id": "env_notion_crm_id"
+        "databaseId": "db_notion_clients_001"
+      },
+      "metadata": {
+        "designer": { "x": 850, "y": 200 }
       }
     },
     {
       "id": 5,
-      "module": "slack:createMessage",
+      "module": "builtin:Iterator",
       "version": 1,
       "parameters": {
-        "channel": "C0123456789"
+        "array": "{{3.recommendedTasks}}"
+      },
+      "metadata": {
+        "designer": { "x": 1100, "y": 200 }
+      }
+    },
+    {
+      "id": 6,
+      "module": "notion:createADatabaseItem",
+      "version": 2,
+      "parameters": {
+        "databaseId": "db_notion_tasks_002"
+      },
+      "metadata": {
+        "designer": { "x": 1350, "y": 200 }
+      }
+    },
+    {
+      "id": 7,
+      "module": "slack:createAMessage",
+      "version": 1,
+      "parameters": {
+        "channelType": "public",
+        "channelId": "C0123456789"
+      },
+      "metadata": {
+        "designer": { "x": 1600, "y": 200 }
       }
     }
   ],
-  "routes": []
+  "connections": [
+    { "from": 1, "to": 2 },
+    { "from": 2, "to": 3 },
+    { "from": 3, "to": 4 },
+    { "from": 4, "to": 5 },
+    { "from": 5, "to": 6 },
+    { "from": 6, "to": 7 }
+  ]
 }
 ```
 
@@ -249,34 +300,33 @@ Below is a lightweight representation of the scenario blueprint. You can adapt t
 
 ## Error Handling & Production Guidelines
 
-Deploying automated workflows in production requires handling network failures, rate limits, and unexpected field payloads.
+Deploying automated agency workflows to production requires strategies for managing external API downtime, rate limits, and unformatted edge cases.
 
-```text
-               ┌────────────────────────┐
-               │    Make Module Step    │
-               └───────────┬────────────┘
-                           │ (Error Encountered)
-                           ▼
-              ┌──────────────────────────┐
-              │ Dynamic Rate Limit / API │
-              └────────────┬─────────────┘
-                           │
-             ┌─────────────┴─────────────┐
-             ▼                           ▼
-    [Break Directive]          [Fallback Directive]
-  (Retry 3x backoff)        (Log to Make Data Store)
+### 1. Handling API Rate Limits & Throttling
+* **Notion API Limits**: Notion enforces a baseline rate limit of **3 requests per second**. When creating multiple sub-tasks via an Iterator module, insert a **Tools > Sleep** module inside the loop (configured to `1000ms`) to avoid triggering HTTP `429 Too Many Requests`.
+* **OpenAI Rate Limits**: Ensure your account tier supports the required Tokens Per Minute (TPM) for `gpt-4o`. Implement an **Error Handler Directive (Break)** on the OpenAI module to automatically retry failed requests exponentially (`Interval: 1 min`, `Attempts: 3`).
+
+### 2. Adding Directives for Robust Workflow Execution
+
+```
+                     ┌──────────────────────────┐
+                     │  Primary Action Module   │
+                     └────────────┬─────────────┘
+                                  │
+                                  ├─ [Success] ──> Proceed to Next Module
+                                  │
+                                  └─ [Error] ────> ┌─────────────────────┐
+                                                   │ Error Handler:      │
+                                                   │ Break / Resume      │
+                                                   └─────────────────────┘
 ```
 
-### 1. Rate Limiting & API Safeguards
-- **Notion API Limits**: Notion limits rate requests to 3 requests per second. Use Make's **Sleep** module inside iterative task loops if processing more than 10 dynamic tasks per client intake.
-- **OpenAI Token Constraints**: Set max tokens (`max_tokens: 1200`) in your API payload to prevent runaway requests and unhandled API timeout errors.
+Attach dedicated Error Handling routes to critical network modules:
 
-### 2. Error Directives Configuration
-Attach dedicated error handler directives to high-risk modules (OpenAI & Notion):
+* **Break Directive**: Use this on the **Notion API** modules. If Notion experiences temporary downtime, Make stores the execution state in the *Incomplete Executions* storage and retries on a schedule without dropping raw webhook submissions.
+* **Resume Directive**: Attach a Resume route on the **JSON Parser** module. If the AI model returns invalid JSON formatting, map default placeholder values into the dataset so the client page is still created.
 
-- **Break Directive**: Attach to the OpenAI module. If OpenAI returns a `429 Too Many Requests` or `503 Service Unavailable`, configure **Break** to retry 3 times at 2-minute exponential backoff intervals.
-- **Resume / Fallback Directive**: If a secondary service (like Slack) fails, catch the error with a **Data Store** module to record the failed payload without interrupting the Notion entry process.
-
-### 3. Webhook Security Strategy
-- **IP Restrictions**: Limit execution triggers strictly to known source IP addresses from your host application.
-- **Token Signature**: Add a secret query string variable (`?token=YOUR_SECURE_TOKEN`) to your Make webhook URL and enforce validation in Step 1 using a Scenario Filter.
+### 3. Production Monitoring Checklist
+* **Data Sanitization**: Strip non-printable ASCII characters and potentially malicious HTML code from incoming webhooks using regular expression formulas (`replace(1.text; /[^\x20-\x7E]/g; "")`).
+* **Execution Idempotency**: Log inbound unique form Submission IDs to a Data Store module. Check incoming payloads against this store using a filter to prevent duplicate executions if a form submits twice.
+* **Dead Letter Queue (DLQ)**: Add an inline fallback path ending in a persistent log (e.g., Google Sheets or PostgreSQL instance) on the final route to capture failed records for audit purposes.
